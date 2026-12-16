@@ -148,6 +148,195 @@
     const privOk = document.getElementById('privOk');
     const privCancel = document.getElementById('privCancel');
 
+
+    // ---------- 裏ページのタグ（推しごとの分類） ----------
+    // タグは drop_items.tags（文字列の配列）にだけ保存する。タグ一覧は写真に付いているタグから作る
+    let tagFilter = null;      // null=すべて / '__none__'=タグなし / それ以外=タグ名
+    let allTags = [];          // [{ name, count }]
+    let tagsReady = false;     // tags列が使えるか（SQL未実行なら false のまま静かに無効化）
+    const TAG_NONE = '__none__';
+    const tagBar = document.getElementById('tagBar');
+
+    function cleanTag(s) {
+      // 検索条件が壊れないよう、区切りに使われる記号は取り除く
+      return String(s || '').replace(/[,{}"\\()]/g, '').replace(/\s+/g, ' ').trim().slice(0, 24);
+    }
+    function tagsOf(x) { return Array.isArray(x.tags) ? x.tags : []; }
+
+    async function loadTags() {
+      if (!isPrivate) { allTags = []; renderTagBar(); return; }
+      const gen = viewGen;
+      const { data, error } = await supabase.from('drop_items').select('tags').eq('is_private', true).range(0, 9999);
+      if (gen !== viewGen) return;
+      if (error) {
+        tagsReady = false;
+        console.warn('[MyDrop] tags列が見つかりません（add_tags.sql を実行するとタグが使えます）', error);
+        renderTagBar();
+        return;
+      }
+      tagsReady = true;
+      document.body.classList.add('tags-ready');
+      renderPreview(); // 先に写真を選んでいた場合もタグボタンを出す
+      const counts = new Map();
+      (data || []).forEach(r => tagsOf(r).forEach(t => counts.set(t, (counts.get(t) || 0) + 1)));
+      allTags = [...counts.entries()].map(([name, count]) => ({ name, count }))
+        .sort((a, b) => a.name.localeCompare(b.name, 'ja'));
+      if (tagFilter && tagFilter !== TAG_NONE && !counts.has(tagFilter)) tagFilter = null; // 使われなくなったタグ
+      renderTagBar();
+    }
+
+    function setTagFilter(t) {
+      tagFilter = t;
+      viewGen++;           // 切替前の読み込み結果を捨てる
+      items = [];
+      list.innerHTML = '';
+      renderTagBar();
+      statusText.textContent = '読み込み中…';
+      refresh();
+    }
+
+    function renderTagBar() {
+      tagBar.innerHTML = '';
+      if (!isPrivate || !tagsReady || !allTags.length) { tagBar.style.display = 'none'; return; }
+      tagBar.style.display = 'flex';
+      const add = (label, value) => {
+        const chip = document.createElement('button');
+        chip.className = 'tag-chip' + (tagFilter === value ? ' active' : '');
+        chip.textContent = label;
+        chip.onclick = () => { if (tagFilter !== value) setTagFilter(value); };
+        tagBar.appendChild(chip);
+      };
+      add('すべて', null);
+      allTags.forEach(t => add(t.name, t.name));
+      add('タグなし', TAG_NONE);
+    }
+
+    // タグ選択画面。targets は tags 配列を持つもの（送信前の写真 or 送信済みの写真）
+    // onApply({ add:[], remove:[] }) を呼ぶ
+    function openTagPicker(targets, onApply) {
+      if (!targets.length) return;
+      const names = new Set(allTags.map(t => t.name));
+      targets.forEach(x => tagsOf(x).forEach(t => names.add(t)));
+      // 各タグの状態：on=全部に付いてる / off=どれにも無い / some=一部だけ
+      const state = new Map();
+      names.forEach(n => {
+        const k = targets.filter(x => tagsOf(x).includes(n)).length;
+        state.set(n, k === 0 ? 'off' : (k === targets.length ? 'on' : 'some'));
+      });
+      const initial = new Map(state);
+
+      const modal = document.createElement('div');
+      modal.className = 'tag-modal';
+      const box = document.createElement('div');
+      box.className = 'tag-box';
+      const title = document.createElement('div');
+      title.className = 'tag-title';
+      title.textContent = targets.length > 1 ? `タグ（${targets.length}枚）` : 'タグ';
+      const chips = document.createElement('div');
+      chips.className = 'tag-chips';
+      const note = document.createElement('div');
+      note.className = 'tag-note';
+
+      function drawChips() {
+        chips.innerHTML = '';
+        [...state.keys()].sort((a, b) => a.localeCompare(b, 'ja')).forEach(n => {
+          const c = document.createElement('button');
+          const st = state.get(n);
+          c.className = 'tag-chip ' + (st === 'on' ? 'active' : st === 'some' ? 'some' : '');
+          c.textContent = n;
+          c.onclick = () => {
+            state.set(n, st === 'on' ? 'off' : 'on');
+            drawChips();
+          };
+          chips.appendChild(c);
+        });
+        if (!state.size) {
+          const empty = document.createElement('div');
+          empty.className = 'tag-note';
+          empty.textContent = 'まだタグがありません。下で名前を入れて追加してください';
+          chips.appendChild(empty);
+        }
+        note.textContent = [...state.values()].includes('some') ? '点線のタグは一部の写真にだけ付いています（押すと全部に付きます）' : '';
+      }
+
+      const addRow = document.createElement('div');
+      addRow.className = 'tag-add';
+      const input = document.createElement('input');
+      input.placeholder = '新しいタグ（例：名前）';
+      input.maxLength = 24;
+      const addBtn = document.createElement('button');
+      addBtn.textContent = '追加';
+      function addNew() {
+        const n = cleanTag(input.value);
+        if (!n) return;
+        state.set(n, 'on');
+        input.value = '';
+        drawChips();
+      }
+      addBtn.onclick = addNew;
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); addNew(); }
+        e.stopPropagation(); // ビューアーの矢印キー操作などに反応させない
+      });
+      addRow.append(input, addBtn);
+
+      const actions = document.createElement('div');
+      actions.className = 'tag-actions';
+      const cancel = document.createElement('button');
+      cancel.textContent = 'キャンセル';
+      const ok = document.createElement('button');
+      ok.className = 'primary';
+      ok.textContent = '決定';
+      actions.append(cancel, ok);
+
+      box.append(title, chips, note, addRow, actions);
+      modal.appendChild(box);
+      document.body.appendChild(modal);
+      drawChips();
+
+      const close = () => modal.remove();
+      cancel.onclick = close;
+      modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+      // ビューアーの上で開いた時、スワイプ等がビューアーに伝わらないようにする
+      ['pointerdown', 'pointermove', 'pointerup', 'wheel'].forEach(ev => modal.addEventListener(ev, (e) => e.stopPropagation()));
+      ok.onclick = () => {
+        if (input.value.trim()) addNew();
+        const add = [], remove = [];
+        state.forEach((st, n) => {
+          if (st === initial.get(n)) return;
+          if (st === 'on') add.push(n);
+          else if (st === 'off') remove.push(n);
+        });
+        close();
+        if (add.length || remove.length) onApply({ add, remove });
+      };
+    }
+
+    function applyTagChange(tags, change) {
+      const s = new Set(tags || []);
+      change.add.forEach(t => s.add(t));
+      change.remove.forEach(t => s.delete(t));
+      return [...s];
+    }
+
+    // 送信済みの写真のタグを更新する
+    async function updateItemTags(targets, change) {
+      statusText.textContent = 'タグを保存中…';
+      const jobs = targets.map(it => {
+        const next = applyTagChange(tagsOf(it), change);
+        if (next.length === tagsOf(it).length && next.every(t => tagsOf(it).includes(t))) return null;
+        it.tags = next;
+        return supabase.from('drop_items').update({ tags: next }).eq('id', it.id);
+      }).filter(Boolean);
+      const results = await Promise.all(jobs);
+      const failed = results.find(r => r && r.error);
+      if (failed) { showError('タグの保存に失敗しました', failed.error); return false; }
+      flashStatus('タグを保存しました');
+      await loadTags();
+      await refresh();
+      return true;
+    }
+
     function openPrivModal() {
       privInput.value = '';
       privError.textContent = '';
@@ -219,6 +408,10 @@
       document.body.classList.toggle('private-mode', priv);
       setSelectMode(false);
       if (!priv) { privCode = null; showR2Usage(null); }
+      tagFilter = null;
+      document.body.classList.remove('tags-ready');
+      tagsReady = false;
+      renderTagBar();
       // 入力途中の内容が別のページに送られないよう、切替時に入力欄をリセット
       textInput.value = '';
       autoGrow();
@@ -233,6 +426,7 @@
       statusText.textContent = '読み込み中…';
       window.scrollTo(0, 0);
       refresh();
+      loadTags();
     }
 
     appTitle.addEventListener('click', () => {
@@ -306,11 +500,11 @@
                 await sleep(1500);
               } else {
                 const thumb = await compressImage(file, 640, 0.8);
-                pendingFiles.push({ kind: 'image', hq: true, blob: file, thumb: thumb.blob, dataUrl: thumb.dataUrl, name: file.name });
+                pendingFiles.push({ kind: 'image', hq: true, blob: file, thumb: thumb.blob, dataUrl: thumb.dataUrl, name: file.name, tags: defaultTags() });
               }
             } else {
               const { blob, dataUrl } = await compressImage(file);
-              pendingFiles.push({ kind: 'image', blob, dataUrl, name: file.name });
+              pendingFiles.push({ kind: 'image', blob, dataUrl, name: file.name, tags: defaultTags() });
             }
           }
         } catch (err) {
@@ -322,6 +516,11 @@
       renderPreview();
       sendBtn.disabled = pendingFiles.length === 0 && !textInput.value.trim();
       statusText.textContent = '';
+    }
+
+    // タグで絞り込んでいる時に写真を送ると、そのタグが最初から付く
+    function defaultTags() {
+      return (isPrivate && tagsReady && tagFilter && tagFilter !== TAG_NONE) ? [tagFilter] : [];
     }
 
     function renderPreview() {
@@ -336,6 +535,17 @@
           const img = document.createElement('img');
           img.src = p.dataUrl;
           wrap.appendChild(img);
+          if (isPrivate && tagsReady) {
+            // 1枚ずつのタグ：サムネイルを押して付ける
+            img.style.cursor = 'pointer';
+            img.onclick = () => openTagPicker([p], (ch) => { p.tags = applyTagChange(p.tags, ch); renderPreview(); });
+            if (tagsOf(p).length) {
+              const lab = document.createElement('div');
+              lab.className = 'preview-tags';
+              lab.textContent = p.tags.join('・');
+              wrap.appendChild(lab);
+            }
+          }
         } else {
           const vBox = document.createElement('div');
           vBox.style.cssText = 'width:56px;height:56px;border-radius:8px;background:#222;color:#fff;display:flex;align-items:center;justify-content:center;font-size:11px;';
@@ -354,6 +564,22 @@
         listWrap.appendChild(wrap);
       });
       previewArea.appendChild(listWrap);
+      const pendImgs = pendingFiles.filter(p => p.kind === 'image');
+      if (isPrivate && tagsReady && pendImgs.length) {
+        const tagRow = document.createElement('div');
+        tagRow.className = 'preview-tag-row';
+        const b = document.createElement('button');
+        b.className = 'preview-tag-btn';
+        b.textContent = pendImgs.length > 1 ? '＃ まとめてタグ' : '＃ タグ';
+        b.onclick = () => openTagPicker(pendImgs, (ch) => {
+          pendImgs.forEach(p => { p.tags = applyTagChange(p.tags, ch); });
+          renderPreview();
+        });
+        const hint = document.createElement('span');
+        hint.textContent = pendImgs.length > 1 ? '1枚ずつ付ける時は写真をタップ' : '';
+        tagRow.append(b, hint);
+        previewArea.appendChild(tagRow);
+      }
       if (pendingFiles.length > 1) {
         const count = document.createElement('div');
         count.className = 'preview-count';
@@ -422,6 +648,7 @@
         const groupId = imageCount >= 2 ? uid() : null;
         const groupRows = []; // グループ分は全部アップロードしてから一括登録（途中の状態を見せないため）
         let usedR2 = false;
+        let usedTags = false;
 
         for (let i = 0; i < files.length; i++) {
           const f = files[i];
@@ -452,6 +679,7 @@
             }
           }
           const row = { type: f.kind, image_path: path, device: DEVICE, is_private: priv };
+          if (priv && tagsReady && tagsOf(f).length) { row.tags = f.tags; usedTags = true; }
           if (groupId && f.kind === 'image') {
             groupRows.push({ row, f });
             continue;
@@ -491,6 +719,7 @@
           }
         }
         if (usedR2) checkR2Usage();
+        if (usedTags && priv === isPrivate) loadTags();
       } catch (err) {
         showError('送信に失敗しました', err);
       }
@@ -657,6 +886,7 @@
     function galleryEntry(it, srcImg) {
       return {
         id: it.id,
+        item: it,
         url: urlOf(it),
         thumb: thumbUrlOf(it),
         srcImg,
@@ -699,8 +929,16 @@
       const copyBtn = mkBtn('コピー');
       const saveBtn = mkBtn('保存');
       const closeBtn = mkBtn('閉じる');
+      const tagBtn = mkBtn('タグ');
+      const useTags = isPrivate && tagsReady;
+      if (useTags) tools.append(tagBtn);
       tools.append(copyBtn, saveBtn, closeBtn);
-      topBar.append(counter, tools);
+      const leftInfo = document.createElement('div');
+      leftInfo.className = 'lb-left';
+      const tagLabel = document.createElement('div');
+      tagLabel.className = 'lb-tags';
+      leftInfo.append(counter, tagLabel);
+      topBar.append(leftInfo, tools);
       overlay.appendChild(topBar);
 
       const prevBtn = mkBtn('‹', 'lb-nav lb-prev');
@@ -756,6 +994,7 @@
       function showCurrent() {
         const g = current();
         counter.textContent = gallery.length > 1 ? `${index + 1} / ${gallery.length}` : '';
+        tagLabel.textContent = useTags ? tagsOf(g.item).map(x => '＃' + x).join('  ') : '';
         prevBtn.style.visibility = index > 0 ? 'visible' : 'hidden';
         nextBtn.style.visibility = index < gallery.length - 1 ? 'visible' : 'hidden';
         // 高画質写真は、まずサムネイルを出してすぐ表示し、元画像が読み込めたら差し替える
@@ -975,6 +1214,13 @@
       nextBtn.onclick = (e) => { e.stopPropagation(); go(1); };
       closeBtn.onclick = close;
       copyBtn.onclick = () => { const g = current(); copyImage(g.url, g.srcImg, copyBtn); };
+      tagBtn.onclick = () => {
+        const g = current();
+        openTagPicker([g.item], async (ch) => {
+          await updateItemTags([g.item], ch);
+          if (current() === g) tagLabel.textContent = tagsOf(g.item).map(x => '＃' + x).join('  ');
+        });
+      };
       saveBtn.onclick = () => { const g = current(); shareOrDownload(g.url, g.filename, g.srcImg); };
 
       document.body.appendChild(overlay);
@@ -1022,6 +1268,7 @@
     const selShare = document.getElementById('selShare');
     const selDelete = document.getElementById('selDelete');
     const selCancel = document.getElementById('selCancel');
+    const selTag = document.getElementById('selTag');
 
     // PCは小さいウィンドウで開くことが多く、画面下のバーが隠れやすいので、ヘッダーのすぐ下に移す
     if (DEVICE === 'pc') {
@@ -1086,7 +1333,7 @@
       unitEls.forEach((el, id) => el.classList.toggle('selected', selected.has(id)));
       const n = selected.size;
       selCount.textContent = n ? `${n}件選択中` : 'タップして選択';
-      selCopy.disabled = selShare.disabled = selDelete.disabled = n === 0;
+      selCopy.disabled = selShare.disabled = selDelete.disabled = selTag.disabled = n === 0;
     }
     function selectedItems() {
       // 画面の並び（新しい順）ではなく、送った順（古い順）で扱う
@@ -1096,6 +1343,12 @@
     selectBtn.addEventListener('click', () => setSelectMode(!selectMode));
     selCancel.addEventListener('click', () => setSelectMode(false));
     selCopy.addEventListener('click', () => copyItems(selectedItems(), selCopy));
+    selTag.addEventListener('click', () => {
+      const targets = selectedItems();
+      openTagPicker(targets, async (ch) => {
+        if (await updateItemTags(targets, ch)) setSelectMode(false);
+      });
+    });
     selShare.addEventListener('click', () => shareItems(selectedItems()));
     selDelete.addEventListener('click', async () => {
       const ok = await deleteItems(selectedItems());
@@ -1358,10 +1611,14 @@
       const gen = viewGen;
       const priv = isPrivate;
       try {
-        const { data, error } = await supabase
+        let q = supabase
           .from('drop_items')
           .select('*')
-          .eq('is_private', priv)
+          .eq('is_private', priv);
+        // 裏ページでタグを選んでいる時は、そのタグの写真だけ
+        if (priv && tagFilter === TAG_NONE) q = q.eq('tags', '{}');
+        else if (priv && tagFilter) q = q.contains('tags', [tagFilter]);
+        const { data, error } = await q
           .order('created_at', { ascending: false })
           .limit(200);
         if (gen !== viewGen) return; // 読み込み中にページが切り替わった場合は結果を捨てる
