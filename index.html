@@ -182,6 +182,7 @@
     flex-shrink:0; height:28px; padding:0 12px; border-radius:14px; cursor:pointer;
     background: var(--card); border:1px solid var(--border); color: var(--sub); font-size:12px;
   }
+  body.select-mode #logoutBtn, body.private-mode #logoutBtn { display:none; }
   body.select-mode .head-btn { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight:600; }
 
   /* ---- LINE風まとめ画像（2列） ---- */
@@ -348,11 +349,13 @@
 </head>
 <body>
 
-<div id="gate">
+<div id="gate" style="display:none;">
   <h2>My Drop</h2>
-  <p style="color:var(--sub);font-size:13px;">アクセスコードを入力してください</p>
-  <input type="password" id="gateInput" placeholder="アクセスコード" />
-  <button id="gateBtn">開く</button>
+  <form id="gateForm">
+    <input type="email" id="gateEmail" name="email" autocomplete="username" autocapitalize="none" placeholder="メール" aria-label="メール" required />
+    <input type="password" id="gateInput" name="password" autocomplete="current-password" placeholder="パスワード" aria-label="パスワード" required />
+    <button type="submit" id="gateBtn">ログイン</button>
+  </form>
   <div id="gateError"></div>
 </div>
 
@@ -361,6 +364,7 @@
     <h1 id="appTitle">My Drop<span class="mode-badge" id="modeBadge">PRIVATE</span></h1>
     <div class="header-right">
       <span class="status" id="statusText">読み込み中…</span>
+      <button class="head-btn" id="logoutBtn">ログアウト</button>
       <button class="head-btn" id="selectBtn">選択</button>
     </div>
   </div>
