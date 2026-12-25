@@ -1,28 +1,37 @@
 (function () {
-  // ---------- アクセスゲート ----------
+  // ---------- ログイン ----------
+  // Supabaseのアカウント（メール＋パスワード）でログインする。一度入れば、その端末では入ったままになる。
+  // データを守っているのはSupabase側の設定（RLS）とCloudflare Worker側の確認で、この画面はその入口。
   const gate = document.getElementById('gate');
   const app = document.getElementById('app');
+  const gateForm = document.getElementById('gateForm');
+  const gateEmail = document.getElementById('gateEmail');
   const gateInput = document.getElementById('gateInput');
   const gateBtn = document.getElementById('gateBtn');
   const gateError = document.getElementById('gateError');
+  let supabase;
+  let started = false;
 
-  function tryUnlock(code) {
-    if (code === ACCESS_CODE) {
-      localStorage.setItem('mydrop_unlocked', '1');
-      gate.style.display = 'none';
-      app.style.display = 'block';
-      init();
-    } else {
-      gateError.textContent = 'コードが違います';
-    }
-  }
-  gateBtn.addEventListener('click', () => tryUnlock(gateInput.value));
-  gateInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') tryUnlock(gateInput.value); });
+  gateForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!supabase || gateBtn.disabled) return;
+    gateBtn.disabled = true;
+    gateError.textContent = '確認中…';
+    const { error } = await supabase.auth.signInWithPassword({ email: gateEmail.value.trim(), password: gateInput.value });
+    gateBtn.disabled = false;
+    if (!error) { gateError.textContent = ''; gateInput.value = ''; return; } // 画面の切り替えは onAuthStateChange が行う
+    if (error.status === 429) gateError.textContent = '試した回数が多すぎます。少し待ってください';
+    else if (error.status === 400) gateError.textContent = 'メールかパスワードが違います';
+    else gateError.textContent = 'ログインできませんでした。通信状態を確認してください';
+  });
 
-  // （自動ロック解除は、必要な変数の準備が整うファイル末尾で行います）
+  document.getElementById('logoutBtn').addEventListener('click', async () => {
+    if (!confirm('この端末からログアウトしますか？')) return;
+    // "local"を外すと、他の端末もログアウトされてしまう
+    await supabase.auth.signOut({ scope: 'local' });
+  });
 
   // ---------- Supabase ----------
-  let supabase;
   const MAX_VIDEO_MB = 15; // 動画1本あたりの上限（無料枠を圧迫しないための目安）
   const DEVICE = /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ? 'phone' : 'pc';
 
@@ -35,21 +44,6 @@
   }
 
   function init() {
-    if (!window.supabase) {
-      showFatal('Supabaseライブラリの読み込みに失敗しました。ネットワーク接続を確認してください。');
-      return;
-    }
-    if (!SUPABASE_URL || SUPABASE_URL.includes('YOUR-PROJECT-ID')) {
-      showFatal('config.js の SUPABASE_URL が未設定です。');
-      return;
-    }
-    if (!SUPABASE_ANON_KEY || SUPABASE_ANON_KEY.includes('YOUR-ANON-PUBLIC-KEY')) {
-      showFatal('config.js の SUPABASE_ANON_KEY が未設定です。');
-      return;
-    }
-
-    supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-
     const textInput = document.getElementById('textInput');
     const sendBtn = document.getElementById('sendBtn');
     const attachBtn = document.getElementById('attachBtn');
@@ -58,12 +52,6 @@
     const list = document.getElementById('list');
     const emptyMsg = document.getElementById('emptyMsg');
     const statusText = document.getElementById('statusText');
-
-    function showFatal(msg) {
-      const s = document.getElementById('statusText');
-      if (s) s.textContent = msg;
-      console.error('[MyDrop]', msg);
-    }
 
     function showError(prefix, err) {
       const msg = (err && (err.message || err.error_description || err.hint)) || String(err) || '不明なエラー';
@@ -79,32 +67,35 @@
     // → 再読み込み・タスキル後は必ず表ページから始まる。
     let isPrivate = false;
     let viewGen = 0; // モード切替のたびに増やし、切替前に始まった読み込み結果を捨てるために使う
-    const PRIV_CODE = (typeof PRIVATE_CODE !== 'undefined') ? String(PRIVATE_CODE) : null;
 
     // ---------- 裏ページの高画質写真（Cloudflare R2） ----------
-    // config.js に R2_WORKER_URL があれば有効。パスワードはWorker側で確認し、メモリ上だけに持つ
+    // config.js に R2_WORKER_URL があれば有効。ログインと裏ページのパスワードはWorker側で確認する
     const R2_URL = (typeof R2_WORKER_URL !== 'undefined' && R2_WORKER_URL)
       ? String(R2_WORKER_URL).replace(/\/+$/, '') : null;
-    let privCode = null; // 裏ページを開いたときに入力したパスワード（Worker認証用）
+    let viewToken = null; // 写真を表示するための期限付きの鍵（裏ページを開くとWorkerから届く。メモリ上だけに持つ）
     const R2_FREE_BYTES = 10e9;  // 無料枠 10GB
     const R2_WARN_BYTES = 9e9;   // 9GBを超えたら警告
     const MAX_HQ_MB = 30;        // 高画質写真1枚あたりの上限
 
-    function hqEnabled() { return isPrivate && !!R2_URL && !!privCode; }
+    function hqEnabled() { return isPrivate && !!R2_URL && !!viewToken; }
     function isR2(it) { return !!(it.image_path && it.image_path.startsWith('r2/')); }
     function r2Key(it) { return it.image_path.slice(3); }
     function r2FileUrl(key) {
-      return `${R2_URL}/file/${key}?t=${encodeURIComponent(privCode || '')}`;
+      return `${R2_URL}/file/${key}?t=${encodeURIComponent(viewToken || '')}`;
+    }
+    async function authHeader() {
+      const { data } = await supabase.auth.getSession();
+      return { Authorization: 'Bearer ' + ((data.session && data.session.access_token) || '') };
     }
     async function r2Put(key, blob, type) {
       const res = await fetch(`${R2_URL}/file/${key}`, {
-        method: 'PUT', headers: { 'X-Code': privCode, 'Content-Type': type || blob.type || 'application/octet-stream' }, body: blob,
+        method: 'PUT', headers: { ...(await authHeader()), 'Content-Type': type || blob.type || 'application/octet-stream' }, body: blob,
       });
       if (!res.ok) throw new Error('高画質ストレージへの保存に失敗しました（' + res.status + '）');
     }
     async function r2Delete(keys) {
       for (const key of keys) {
-        try { await fetch(`${R2_URL}/file/${key}`, { method: 'DELETE', headers: { 'X-Code': privCode } }); }
+        try { await fetch(`${R2_URL}/file/${key}`, { method: 'DELETE', headers: await authHeader() }); }
         catch (e) { console.error('[MyDrop] r2 delete failed', key, e); }
       }
     }
@@ -135,8 +126,12 @@
     async function checkR2Usage() {
       if (!hqEnabled()) { showR2Usage(null); return; }
       try {
-        const res = await fetch(`${R2_URL}/usage`, { headers: { 'X-Code': privCode } });
-        if (res.ok && isPrivate) showR2Usage(await res.json());
+        const res = await fetch(`${R2_URL}/usage`, { headers: await authHeader() });
+        if (res.ok && isPrivate) {
+          const u = await res.json();
+          viewToken = u.viewToken || viewToken;
+          showR2Usage(u);
+        }
       } catch (e) { console.error('[MyDrop] usage check failed', e); }
     }
 
@@ -358,47 +353,24 @@
     async function tryPrivUnlock() {
       const typed = privInput.value;
       if (!typed) return;
-      if (R2_URL) {
-        // 高画質ストレージ（Worker）にパスワードを確認してもらう
-        privOk.disabled = true;
-        privError.textContent = '確認中…';
-        try {
-          const res = await fetch(`${R2_URL}/usage`, { headers: { 'X-Code': typed } });
-          if (res.ok) {
-            const u = await res.json();
-            privCode = typed;
-            closePrivModal();
-            setMode(true);
-            showR2Usage(u);
-            return;
-          }
-          if (res.status === 401) { wrongPrivCode(); return; }
-          throw new Error('status ' + res.status);
-        } catch (err) {
-          console.error('[MyDrop] worker unlock failed', err);
-          // Workerにつながらない場合：config.jsのパスワードで開けるが、高画質保存は使えない
-          if (PRIV_CODE && typed === PRIV_CODE) {
-            privCode = null;
-            closePrivModal();
-            setMode(true);
-            statusText.textContent = '高画質ストレージに接続できないため、今は通常画質で保存されます';
-            return;
-          }
-          privError.textContent = '高画質ストレージに接続できません';
-        } finally {
-          privOk.disabled = false;
-        }
-        return;
-      }
-      if (!PRIV_CODE) {
-        privError.textContent = 'config.js に PRIVATE_CODE が未設定です';
-        return;
-      }
-      if (typed === PRIV_CODE) {
+      if (!R2_URL) { privError.textContent = 'config.js に R2_WORKER_URL が未設定です'; return; }
+      // パスワードが合っているかは、Cloudflare Worker がログインと合わせて確認する
+      privOk.disabled = true;
+      privError.textContent = '確認中…';
+      try {
+        const res = await fetch(`${R2_URL}/usage`, { headers: { ...(await authHeader()), 'X-Code': typed } });
+        if (res.status === 401) { wrongPrivCode(); return; }
+        const u = res.ok ? await res.json() : null;
+        if (!u || !u.viewToken) throw new Error('status ' + res.status);
+        viewToken = u.viewToken;
         closePrivModal();
         setMode(true);
-      } else {
-        wrongPrivCode();
+        showR2Usage(u);
+      } catch (err) {
+        console.error('[MyDrop] worker unlock failed', err);
+        privError.textContent = '写真の保存場所に接続できません';
+      } finally {
+        privOk.disabled = false;
       }
     }
 
@@ -407,7 +379,7 @@
       viewGen++;
       document.body.classList.toggle('private-mode', priv);
       setSelectMode(false);
-      if (!priv) { privCode = null; showR2Usage(null); }
+      if (!priv) { viewToken = null; showR2Usage(null); }
       tagFilter = null;
       document.body.classList.remove('tags-ready');
       tagsReady = false;
@@ -1277,9 +1249,26 @@
       header.parentNode.insertBefore(selectBar, header.nextSibling);
     }
 
+    // drop-images は非公開なので、期限付きのURLを作ってから表示する。
+    // 同じ写真には同じURLを使い回す（4秒ごとの更新で読み込み直しにならないように）
+    const SIGNED_SECONDS = 60 * 60 * 24;
+    const signedUrls = new Map(); // path → { url, renewAt }
+    async function prepareUrls(rows) {
+      const now = Date.now();
+      const paths = rows.filter(it => isMedia(it) && it.image_path && !isR2(it))
+        .map(it => it.image_path)
+        .filter(p => !(signedUrls.has(p) && signedUrls.get(p).renewAt > now));
+      if (!paths.length) return;
+      const { data, error } = await supabase.storage.from('drop-images').createSignedUrls(paths, SIGNED_SECONDS);
+      if (error) { console.error('[MyDrop] 写真のURLを作れませんでした', error); return; }
+      data.forEach(d => {
+        if (d.signedUrl) signedUrls.set(d.path, { url: d.signedUrl, renewAt: now + SIGNED_SECONDS * 500 });
+      });
+    }
     function urlOf(it) {
       if (isR2(it)) return r2FileUrl(r2Key(it));
-      return supabase.storage.from('drop-images').getPublicUrl(it.image_path).data.publicUrl;
+      const s = signedUrls.get(it.image_path);
+      return s ? s.url : '';
     }
     // 一覧表示用（高画質写真はサムネイル、それ以外は元と同じ）
     function thumbUrlOf(it) {
@@ -1626,6 +1615,8 @@
           showError('読み込みに失敗しました', error);
           return;
         }
+        await prepareUrls(data || []);
+        if (gen !== viewGen) return;
         items = data || [];
         render();
         if (statusText.textContent === '読み込み中…') statusText.textContent = '';
@@ -1639,11 +1630,26 @@
     setInterval(refresh, 4000);
   }
 
-  // 前回アクセスコードを入力済みなら自動でロック解除する
-  // （supabase変数など、initが必要とする準備がすべて整った後にここで実行する）
-  if (localStorage.getItem('mydrop_unlocked') === '1') {
-    gate.style.display = 'none';
-    app.style.display = 'block';
-    init();
+  // ---------- 起動 ----------
+  if (!window.supabase) {
+    gate.style.display = 'block';
+    gateError.textContent = '読み込みに失敗しました。ネットワーク接続を確認してください';
+  } else {
+    supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    try { localStorage.removeItem('mydrop_unlocked'); } catch (e) { /* 以前のアクセスコードの名残。消せなくても問題ない */ }
+    // 最初の確認・ログイン・ログアウトのどれも、ここに知らせが来る
+    supabase.auth.onAuthStateChange((_event, session) => {
+      if (session) {
+        if (started) return;
+        started = true;
+        gate.style.display = 'none';
+        app.style.display = 'block';
+        setTimeout(init, 0); // この中で直接Supabaseを呼ぶと固まることがあるため、少しずらす
+      } else if (started) {
+        location.reload(); // 表示中の内容を残さず、ログイン画面に戻す
+      } else {
+        gate.style.display = 'block';
+      }
+    });
   }
 })();
