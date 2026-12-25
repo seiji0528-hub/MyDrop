@@ -8,7 +8,7 @@
 // どれも秘密の値ではない（アプリの config.js にも書いてある）
 const SUPABASE_URL = 'https://doeevvuikcxovqihkefw.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_G4qfcMYF67VfFqInuhUDpw_UlYAYTJp';
-const OWNER_ID = '90ea80e0-f22f-4e7c-b7c5-6f69894d1338'; // 使ってよいただ1人のユーザーID
+const OWNER_ID = 'fcf786ae-49f3-473b-bee4-1d16bab3b8ce'; // 使ってよいただ1人のユーザーID
 
 const MAX_BYTES = 35 * 1024 * 1024;
 const KEY_PATTERN = /^(thumb\/)?[a-z0-9]+\.(jpg|png|webp|gif|heic|heif|avif)$/;
